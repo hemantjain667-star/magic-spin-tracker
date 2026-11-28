@@ -50,8 +50,16 @@ public class FloatingOverlayService extends Service {
 
     private static final String CH_ID = "magic_spin_overlay_channel";
     private static final int NOTIF_ID = 4109;
-    private static final long OCR_MS = 250L, LOCK_MS = 2000L, REPEAT_SAFE_MS = 10000L; // 0.25s fast scan!
+    private static final long OCR_MS = 250L, LOCK_MS = 2000L, REPEAT_SAFE_MS = 10000L;
     private static final Object Q_LOCK = new Object();
+
+    // Clear spoken words so 0 says "zero" (never "O") and 30 says "thirty" (never "three oh")!
+    private static final String[] NUM_WORDS = {
+            "zero","one","two","three","four","five","six","seven","eight","nine",
+            "ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen",
+            "twenty","twenty one","twenty two","twenty three","twenty four","twenty five","twenty six","twenty seven","twenty eight","twenty nine",
+            "thirty","thirty one","thirty two","thirty three","thirty four","thirty five","thirty six"
+    };
 
     public static class PendingActions {
         public final List<Integer> spins;
@@ -172,7 +180,12 @@ public class FloatingOverlayService extends Service {
         });
     }
 
-    private void speakNum(int num) { if (voiceOn && tts != null && ttsReady) { try { tts.speak(String.valueOf(num), TextToSpeech.QUEUE_FLUSH, null, "n_" + num); } catch (Exception ignored) {} } }
+    private void speakNum(int num) {
+        if (voiceOn && tts != null && ttsReady && num >= 0 && num < NUM_WORDS.length) {
+            try { tts.speak(NUM_WORDS[num], TextToSpeech.QUEUE_FLUSH, null, "n_" + num); } catch (Exception ignored) {}
+        }
+    }
+
     private void speakAlert(String msg) { if (tts != null && ttsReady) { try { tts.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "alrt"); } catch (Exception ignored) {} } }
     private void startResultBlink(boolean isHit) { blinkTone = isHit ? 1 : 2; blinkStepsLeft = 6; runBlinkStep(); }
     private void runBlinkStep() { updateUI(); if (blinkStepsLeft <= 0) { blinkTone = 0; updateUI(); return; } blinkStepsLeft--; uiHdl.postDelayed(this::runBlinkStep, 200L); }
@@ -280,7 +293,6 @@ public class FloatingOverlayService extends Service {
         }, OCR_MS);
     }
 
-    // PARALLEL 2-ZONE ZOOMED OCR with Low-Brightness Auto-Boost + Pass-2 Fallback!
     private void scanFrame() {
         if (proj == null || !boxVis || boxSW <= 0 || boxSH <= 0) return;
         if (lastOcr != null && (System.currentTimeMillis() - lastSubMs) < LOCK_MS) return;
@@ -317,7 +329,6 @@ public class FloatingOverlayService extends Service {
             Bitmap rightRaw = Bitmap.createBitmap(rawBar, rightX, 0, rightW, ch);
             rawBar.recycle();
 
-            // Show zoomed Left New-Spin box in expanded mini preview!
             final Bitmap mp = Bitmap.createScaledBitmap(leftRaw, 64, 48, true);
             uiHdl.post(() -> { if (previewImg != null) previewImg.setImageBitmap(mp); if (lastPrevBmp != null && !lastPrevBmp.isRecycled()) lastPrevBmp.recycle(); lastPrevBmp = mp; });
 
@@ -349,7 +360,6 @@ public class FloatingOverlayService extends Service {
                 }
             };
 
-            // Left New-Spin Box: Pass 1 (220px Adaptive B&W) -> Pass 2 (200px Auto-Brightened Zoom Fallback!)
             ocr.process(InputImage.fromBitmap(leftBw, 0))
                     .addOnSuccessListener(vt -> {
                         Integer v1 = OcrHelper.parseLeftSlot(vt.getText(), firstCol);
@@ -363,6 +373,8 @@ public class FloatingOverlayService extends Service {
                                     .addOnSuccessListener(vt2 -> {
                                         Integer v2 = OcrHelper.parseLeftSlot(vt2.getText(), firstCol);
                                         if (v2 == null && firstCol == OcrHelper.COL_RED && hints[0]) v2 = 1;
+                                        // Solid 30%+ Green badge with white digit inside + Right-Box Shift verification = 100% real 0!
+                                        if (v2 == null && firstCol == OcrHelper.COL_GRN && hints[1]) v2 = 0;
                                         leftHolder[0] = v2;
                                     })
                                     .addOnCompleteListener(t2 -> { leftBoost.recycle(); finishBoth.run(); });
@@ -370,7 +382,6 @@ public class FloatingOverlayService extends Service {
                     })
                     .addOnFailureListener(e -> { leftBw.recycle(); leftBoost.recycle(); finishBoth.run(); });
 
-            // Right Verify Zone in parallel
             ocr.process(InputImage.fromBitmap(rightBw, 0))
                     .addOnSuccessListener(vt -> rightHolder[0] = OcrHelper.parseRightHistory(vt))
                     .addOnCompleteListener(t -> { rightBw.recycle(); finishBoth.run(); });
@@ -395,16 +406,13 @@ public class FloatingOverlayService extends Service {
 
         List<Integer> cur = new ArrayList<>(); cur.add(n0); cur.addAll(right);
 
-        // 1. Same sequence -> STRICT HOLD (0% double!)
         if (lastHist != null && sameHead(cur, lastHist)) {
             candSig = null; candN0 = null; stCnt = 0; n0StCnt = 0;
             ocrTxt = OcrHelper.cTag(col) + " HOLD:" + n0; updateUI(); return;
         }
 
-        // Track 2 consecutive identical reads of n0 (0.5s total -> stops 34->32 fade-in misread!)
         if (n0.equals(candN0)) n0StCnt++; else { candN0 = n0; n0StCnt = 1; }
 
-        // 2. SHIFT BY 1 (~0.5s fast + 2-frame n0 confirmation -> NEVER misreads 34 as 32!)
         if (lastHist != null && lastHist.size() >= 2) {
             boolean m0 = right.get(0).equals(lastHist.get(0));
             boolean m1 = right.get(1).equals(lastHist.get(1));
@@ -413,16 +421,13 @@ public class FloatingOverlayService extends Service {
                 if (lastOcr != null && lastOcr.equals(n0) && elapsed < REPEAT_SAFE_MS) {
                     ocrTxt = OcrHelper.cTag(col) + " HOLD:" + n0; updateUI(); return;
                 }
-                if (n0StCnt < 2) {
-                    ocrTxt = OcrHelper.cTag(col) + " " + n0 + " (1/2)"; updateUI(); return;
-                }
+                if (n0StCnt < 2) { ocrTxt = OcrHelper.cTag(col) + " " + n0 + " (1/2)"; updateUI(); return; }
                 lastHist = cur; candSig = null; candN0 = null; stCnt = 0; n0StCnt = 0;
                 ocrTxt = OcrHelper.cTag(col) + " ADD:" + n0;
                 submitSpin(n0, "ocr"); return;
             }
         }
 
-        // 3. SHIFT BY 2 (Auto-recovers 1 missed spin cleanly after 2 steady n0 frames!)
         if (lastHist != null && right.size() >= 3 && lastHist.size() >= 2
                 && right.get(1).equals(lastHist.get(0)) && right.get(2).equals(lastHist.get(1))) {
             if (n0StCnt < 2) { ocrTxt = OcrHelper.cTag(col) + " +2?"; updateUI(); return; }
@@ -432,7 +437,6 @@ public class FloatingOverlayService extends Service {
             ocrTxt = OcrHelper.cTag(col) + " +2:" + n0; updateUI(); return;
         }
 
-        // 4. First spin ever OR switched table
         String sig = cur.toString();
         if (sig.equals(candSig)) stCnt++; else { candSig = sig; stCnt = 1; }
 
