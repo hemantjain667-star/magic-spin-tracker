@@ -1,4 +1,4 @@
-com.hemantjain.magicspintracker; import android.graphics.Bitmap; import
+package com.hemantjain.magicspintracker; import android.graphics.Bitmap; import
 android.graphics.Canvas; import android.graphics.Color; import
 com.google.mlkit.vision.text.Text; import java.util.ArrayList; import
 java.util.Collections; import java.util.List; public class OcrHelper { public
